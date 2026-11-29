@@ -1,83 +1,94 @@
-// The World in One Picture — Sunday 29 November 2026 (v2)
-// Entry program for the make.fun bounty news-image-20261129
-// (Node 22, standard library only, no network).
+// main.ts — entrypoint for the make.fun bounty news-image-20261129.
 //
-// The repository holds the finished poster as entry.png. Running this
-// program checks the poster against the contest gate — the PNG
-// signature, the 1 MiB size cap and the 1024x1024 IHDR dimensions —
-// then writes it unchanged to $MAKEFUN_OUTPUT_DIR/entry.png (default
-// /output) and proves the copy is exact by length, SHA-256 and a full
-// byte comparison.
+// The poster for this entry lives next to this file as entry.png. This
+// program is its delivery check: it confirms the poster really is the
+// 1024x1024 PNG it claims to be, stages an exact copy into the output
+// directory named by MAKEFUN_OUTPUT_DIR (falling back to /output), and
+// then proves the staged copy is byte-for-byte identical to the
+// original before reporting success.
+//
+// Node 22, standard library only, no network access.
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { dirname, join } from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SIZE_CAP = 1024 * 1024; // the gate's 1 MiB cap
-const SIDE = 1024; // poster is square: 1024x1024
-const SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const ONE_MIB = 1_048_576;
+const EXPECTED_SIDE = 1024;
+// Every PNG begins with these eight bytes.
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
-function die(reason: string): never {
+function reject(reason: string): never {
   console.error(`entry.png rejected: ${reason}`);
   process.exit(1);
 }
 
-const repoDir = dirname(fileURLToPath(import.meta.url));
-const poster = readFileSync(join(repoDir, "entry.png"));
-
-// The gate tells a PNG from a JPEG by its first bytes, so check the
-// eight-byte signature before anything else.
-if (poster.length < SIGNATURE.length || !poster.subarray(0, 8).equals(SIGNATURE)) {
-  die("missing PNG signature");
+const here = path.dirname(fileURLToPath(import.meta.url));
+const posterPath = path.join(here, "entry.png");
+const poster = await readFile(posterPath).catch(() => null);
+if (poster === null) {
+  reject(`could not read ${posterPath}`);
 }
 
-// Whole file, at most 1 MiB.
-if (poster.length > SIZE_CAP) {
-  die(`${poster.length} bytes is over the 1 MiB cap`);
+// 1. The signature must be the PNG magic number.
+const signatureOk =
+  poster.length >= PNG_MAGIC.length &&
+  PNG_MAGIC.every((byte, index) => poster[index] === byte);
+if (!signatureOk) {
+  reject("the first eight bytes are not the PNG signature");
 }
 
-// The first chunk starts at byte 8: four bytes of length, four of type,
-// then the chunk data. IHDR data is always 13 bytes, so the length field
-// must read 13 before the type is trusted. The data itself opens with
-// width and height as big-endian uint32s, at offsets 16 and 20.
+// 2. The contest caps the image at one mebibyte.
+if (poster.length > ONE_MIB) {
+  reject(`${poster.length} bytes exceeds the 1 MiB limit`);
+}
+
+// 3. The first chunk has to be a 13-byte IHDR. Its length field sits at
+//    bytes 8-11 and its type at bytes 12-15; the image dimensions are
+//    the two big-endian uint32s that open the IHDR data at bytes 16
+//    and 20.
 if (poster.readUInt32BE(8) !== 13) {
-  die("first chunk length is not the IHDR 13");
+  reject("the first chunk does not declare the 13-byte IHDR length");
 }
-if (poster.toString("ascii", 12, 16) !== "IHDR") {
-  die("first chunk is not IHDR");
+if (poster.toString("latin1", 12, 16) !== "IHDR") {
+  reject("the first chunk is not IHDR");
 }
 const width = poster.readUInt32BE(16);
 const height = poster.readUInt32BE(20);
-if (width !== SIDE || height !== SIDE) {
-  die(`poster is ${width}x${height}, not 1024x1024`);
+if (width !== EXPECTED_SIDE || height !== EXPECTED_SIDE) {
+  reject(`dimensions are ${width}x${height}, not 1024x1024`);
 }
 
-// The IHDR data continues with the bit depth (offset 24) and the colour
-// type (offset 25). Both must be values the PNG specification allows —
-// depths 1, 2, 4, 8 or 16 and colour types 0, 2, 3, 4 or 6 — otherwise
-// the header is corrupt even when the dimensions read correctly.
+// Two more IHDR fields follow the dimensions: the bit depth at byte 24
+// and the colour type at byte 25. The PNG specification only allows
+// bit depths of 1, 2, 4, 8 or 16 and colour types 0, 2, 3, 4 or 6, so
+// anything else means the header cannot be trusted.
+const LEGAL_BIT_DEPTHS = [1, 2, 4, 8, 16];
+const LEGAL_COLOUR_TYPES = [0, 2, 3, 4, 6];
 const bitDepth = poster[24];
 const colourType = poster[25];
-if (![1, 2, 4, 8, 16].includes(bitDepth)) {
-  die(`IHDR bit depth ${bitDepth} is not a legal PNG value`);
+if (!LEGAL_BIT_DEPTHS.includes(bitDepth)) {
+  reject(`bit depth ${bitDepth} is not a legal PNG value`);
 }
-if (![0, 2, 3, 4, 6].includes(colourType)) {
-  die(`IHDR colour type ${colourType} is not a legal PNG value`);
+if (!LEGAL_COLOUR_TYPES.includes(colourType)) {
+  reject(`colour type ${colourType} is not a legal PNG value`);
 }
 
-// Deliver the poster byte-for-byte.
+// Stage the copy.
 const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-mkdirSync(outDir, { recursive: true });
-const target = join(outDir, "entry.png");
-writeFileSync(target, poster);
+await mkdir(outDir, { recursive: true });
+const stagedPath = path.join(outDir, "entry.png");
+await writeFile(stagedPath, poster);
 
-// Prove the delivery: re-read what was written and compare length,
-// SHA-256 and every byte against the repository poster.
-const written = readFileSync(target);
-const digest = createHash("sha256").update(written).digest("hex");
-if (written.length !== poster.length || !written.equals(poster)) {
-  die("written file differs from the repository poster");
+// Verify the staged copy: same length, same digest, same bytes.
+const staged = await readFile(stagedPath);
+const digest = createHash("sha256").update(staged).digest("hex");
+if (staged.length !== poster.length) {
+  reject("the staged copy has a different length than the original");
+}
+if (!staged.equals(poster)) {
+  reject("the staged copy differs from the original");
 }
 
-console.log(`OK entry.png ${written.length} bytes 1024x1024 sha256 ${digest}`);
+console.log(`OK entry.png ${staged.length} bytes 1024x1024 sha256 ${digest}`);
